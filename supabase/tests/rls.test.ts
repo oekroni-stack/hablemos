@@ -118,6 +118,11 @@ describe('migrations and RLS', () => {
     expect(bob.rows).toHaveLength(0)
   })
 
+  it('does not let API roles call the signup trigger function', async () => {
+    await expect(as(ALICE, () => db.query(`select public.handle_new_user()`))).rejects.toThrow(/permission denied/)
+    await expect(as(null, () => db.query(`select public.handle_new_user()`))).rejects.toThrow(/permission denied/)
+  })
+
   it('lets users read their AI usage but not write it', async () => {
     const { rows } = await as(ALICE, () => db.query(`select * from public.ai_usage`))
     expect(rows).toHaveLength(1)
