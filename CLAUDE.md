@@ -7,6 +7,7 @@
 - מפתחות API רק ב־ Supabase Edge Functions secrets, לעולם לא בקוד הלקוח.
 - לפני כל push: npm run validate-content && npm run lint && npm run test && npm run build (או בקיצור npm run check).
 - שינוי סכמה רק דרך מיגרציה חדשה ב־ supabase/migrations.
+- כל טבלה חדשה צריכה grant מפורש באותה מיגרציה (anon, authenticated, service_role). פרויקט ה־Supabase לא נותן הרשאות לבד, ובלי grant כל בקשה מהאפליקציה נכשלת (QA PERM-12).
 
 ## מבנה ופקודות
 

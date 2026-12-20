@@ -1,5 +1,7 @@
 // Runs every migration on an in-memory Postgres (PGlite) with a minimal stand-in for
-// Supabase's auth schema, then checks that RLS keeps each user's rows private.
+// Supabase's auth schema, then checks table privileges and that RLS keeps each user's rows private.
+// The stand-in grants only what a new Supabase project grants on its own (schema usage, no
+// table privileges), so every table privilege the app needs has to come from a migration.
 import { PGlite } from '@electric-sql/pglite'
 import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -17,13 +19,13 @@ const AUTH_STUB = `
     $$ select nullif(current_setting('request.jwt.claim.sub', true), '')::uuid $$;
   grant usage on schema auth to anon, authenticated;
   grant execute on function auth.uid() to anon, authenticated;
+  grant usage on schema public to anon, authenticated, service_role;
 `
 
-const GRANTS = `
-  grant usage on schema public to anon, authenticated, service_role;
-  grant all on all tables in schema public to anon, authenticated, service_role;
-  grant all on all sequences in schema public to anon, authenticated, service_role;
-`
+const LEARNER_TABLES = [
+  'unit_progress', 'exercise_attempts', 'srs_cards', 'conversations', 'conversation_turns',
+  'daily_activity', 'placement_results', 'user_achievements',
+]
 
 const ALICE = '00000000-0000-0000-0000-00000000000a'
 const BOB = '00000000-0000-0000-0000-00000000000b'
@@ -45,12 +47,15 @@ beforeAll(async () => {
   for (const file of readdirSync(migrationsDir).filter((f) => f.endsWith('.sql')).sort()) {
     await db.exec(readFileSync(join(migrationsDir, file), 'utf8'))
   }
-  await db.exec(GRANTS)
   await db.exec(`
     insert into auth.users (id, raw_user_meta_data) values
       ('${ALICE}', '{"full_name":"Alice"}'), ('${BOB}', '{"full_name":"Bob"}');
     insert into public.units (id, level, position, title_he, title_es, can_do_he)
       values ('a1-01', 'A1', 1, 'שלום', 'Hola', 'להציג את עצמי');
+    insert into public.lessons (id, unit_id, position, kind, title_he, content)
+      values ('a1-01-l1', 'a1-01', 1, 'lesson', 'שיעור', '{}');
+    insert into public.exercises (id, lesson_id, type, payload, skill)
+      values ('a1-01-l1-e1', 'a1-01-l1', 'flashcard', '{}', 'vocab');
     insert into public.srs_cards (user_id, item_type, item_id, due)
       values ('${ALICE}', 'lexeme', 'hola', now()), ('${BOB}', 'lexeme', 'adios', now());
     insert into public.conversations (id, user_id) values ('11111111-1111-1111-1111-111111111111', '${ALICE}');
@@ -86,7 +91,7 @@ describe('migrations and RLS', () => {
     expect(rows).toHaveLength(1)
     await expect(
       as(ALICE, () => db.query(`insert into public.units (id, level, position, title_he, title_es, can_do_he) values ('x','A1',9,'x','x','x')`)),
-    ).rejects.toThrow(/row-level security/)
+    ).rejects.toThrow(/permission denied/)
   })
 
   it('shows a user only their own learner rows', async () => {
@@ -98,9 +103,61 @@ describe('migrations and RLS', () => {
     expect(bobProfiles.rows).toHaveLength(1)
   })
 
-  it('shows anonymous visitors no learner rows', async () => {
-    const { rows } = await as(null, () => db.query(`select * from public.srs_cards`))
-    expect(rows).toEqual([])
+  it('gives anonymous visitors no access to learner data', async () => {
+    for (const table of [...LEARNER_TABLES, 'profiles', 'ai_usage']) {
+      await expect(as(null, () => db.query(`select * from public.${table}`))).rejects.toThrow(/permission denied/)
+    }
+  })
+
+  // QA PERM-12: without table grants every request from the app failed, even for a user's own rows.
+  it('lets a signed-in user read and write their own rows in every learner table', async () => {
+    for (const table of [...LEARNER_TABLES, 'profiles', 'ai_usage', 'units', 'lessons', 'exercises', 'lexemes']) {
+      await expect(as(ALICE, () => db.query(`select * from public.${table}`)), table).resolves.toBeDefined()
+    }
+    await as(ALICE, async () => {
+      await db.query(`insert into public.srs_cards (user_id, item_type, item_id, due) values ($1, 'lexeme', 'gracias', now())`, [ALICE])
+      // identity columns: inserting must not need extra sequence privileges
+      await db.query(`insert into public.exercise_attempts (exercise_id, score) values ('a1-01-l1-e1', 1)`)
+      await db.query(`insert into public.conversation_turns (conversation_id, role, text_es) values ('11111111-1111-1111-1111-111111111111', 'user', 'Gracias')`)
+      await db.query(`insert into public.daily_activity (day, xp) values (current_date, 10)`)
+      const updated = await db.query(`update public.profiles set daily_goal_minutes = 30 where user_id = $1`, [ALICE])
+      expect(updated.affectedRows).toBe(1)
+    })
+    const { rows } = await db.query(`select 1 from public.daily_activity where user_id = $1`, [ALICE])
+    expect(rows).toHaveLength(1)
+  })
+
+  it('lets service_role (seed script, Edge Functions) write content and AI usage', async () => {
+    await db.exec(`set role service_role`)
+    try {
+      await db.query(`insert into public.lexemes (id, es, he) values ('hola', 'hola', 'שלום')`)
+      await db.query(`insert into public.ai_usage (user_id, kind, units) values ($1, 'grade', 5)`, [ALICE])
+    } finally {
+      await db.exec('reset role')
+    }
+  })
+
+  // QA DATA-04: a user could delete their own profile, and nothing recreated it.
+  it('does not let users create or delete profiles', async () => {
+    await expect(as(ALICE, () => db.query(`delete from public.profiles where user_id = $1`, [ALICE]))).rejects.toThrow(/permission denied/)
+    await expect(as(ALICE, () => db.query(`insert into public.profiles (user_id) values ($1)`, [ALICE]))).rejects.toThrow(/permission denied/)
+    const { rows } = await db.query(`select 1 from public.profiles where user_id = $1`, [ALICE])
+    expect(rows).toHaveLength(1)
+  })
+
+  // QA IN-08: any text was accepted as a time zone.
+  it('accepts only real time zone names', async () => {
+    await expect(as(ALICE, () => db.query(`update public.profiles set timezone = 'Mars/Base' where user_id = $1`, [ALICE]))).rejects.toThrow(
+      /unknown time zone/,
+    )
+    await as(ALICE, () => db.query(`update public.profiles set timezone = 'America/Mexico_City' where user_id = $1`, [ALICE]))
+    const { rows } = await db.query<{ timezone: string }>(`select timezone from public.profiles where user_id = $1`, [ALICE])
+    expect(rows[0].timezone).toBe('America/Mexico_City')
+  })
+
+  it('does not let a user change another user\'s profile', async () => {
+    const updated = await as(BOB, () => db.query(`update public.profiles set display_name = 'hacked' where user_id = $1`, [ALICE]))
+    expect(updated.affectedRows).toBe(0)
   })
 
   it('does not let a user write rows for someone else', async () => {
@@ -112,9 +169,10 @@ describe('migrations and RLS', () => {
   })
 
   it('keeps conversation turns private to the conversation owner', async () => {
-    const alice = await as(ALICE, () => db.query(`select * from public.conversation_turns`))
+    const alice = await as(ALICE, () => db.query<{ conversation_id: string }>(`select conversation_id from public.conversation_turns`))
     const bob = await as(BOB, () => db.query(`select * from public.conversation_turns`))
-    expect(alice.rows).toHaveLength(1)
+    expect(alice.rows.length).toBeGreaterThan(0)
+    expect(alice.rows.every((r) => r.conversation_id === '11111111-1111-1111-1111-111111111111')).toBe(true)
     expect(bob.rows).toHaveLength(0)
   })
 
@@ -124,10 +182,13 @@ describe('migrations and RLS', () => {
   })
 
   it('lets users read their AI usage but not write it', async () => {
-    const { rows } = await as(ALICE, () => db.query(`select * from public.ai_usage`))
-    expect(rows).toHaveLength(1)
+    const { rows } = await as(ALICE, () => db.query<{ user_id: string }>(`select user_id from public.ai_usage`))
+    expect(rows.length).toBeGreaterThan(0)
+    expect(rows.every((r) => r.user_id === ALICE)).toBe(true)
+    const bob = await as(BOB, () => db.query(`select * from public.ai_usage`))
+    expect(bob.rows).toHaveLength(0)
     await expect(
       as(ALICE, () => db.query(`insert into public.ai_usage (user_id, kind, units) values ($1, 'chat', -1000)`, [ALICE])),
-    ).rejects.toThrow(/row-level security/)
+    ).rejects.toThrow(/permission denied/)
   })
 })

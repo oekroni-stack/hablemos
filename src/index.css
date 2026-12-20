@@ -20,7 +20,8 @@
   --success: oklch(0.52 0.14 150);
   --warning: oklch(0.6 0.15 60);
   --border: oklch(0.9 0.01 260);
-  --input: oklch(0.9 0.01 260);
+  /* Form field borders need 3:1 against the page (WCAG 1.4.11, QA A11Y-02): 3.5:1 here. */
+  --input: oklch(0.62 0.02 260);
   --ring: oklch(0.51 0.1 186);
   --radius: 0.75rem;
 }
@@ -42,7 +43,7 @@
   --success: oklch(0.72 0.15 150);
   --warning: oklch(0.78 0.14 70);
   --border: oklch(0.3 0.02 260);
-  --input: oklch(0.3 0.02 260);
+  --input: oklch(0.55 0.02 260); /* 3.9:1 against the dark page */
   --ring: oklch(0.72 0.11 186);
 }
 

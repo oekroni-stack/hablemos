@@ -14,7 +14,9 @@ export function HomePage() {
           <Es>¡Hola!</Es>
         </h1>
         {session && (
-          <Button variant="ghost" onClick={() => supabase?.auth.signOut()}>
+          // scope 'local' clears this device's session before calling the server, so sign-out
+          // works offline (QA NET-02) and does not sign the user out on their other devices.
+          <Button variant="ghost" onClick={() => supabase?.auth.signOut({ scope: 'local' })}>
             יציאה
           </Button>
         )}
